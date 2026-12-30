@@ -1,0 +1,67 @@
+name: Automatic Repository Backup
+
+on:
+  push:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 2 * * *'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: backup-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  backup:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Clone source repository
+        env:
+          BACKUP_GIT_PASSWORD: ${{ github.token }}
+          GIT_TERMINAL_PROMPT: '0'
+        run: |
+          git -c credential.helper= \
+            -c 'credential.helper=!f() { if [ "$1" = get ]; then printf "username=x-access-token\npassword=%s\n" "$BACKUP_GIT_PASSWORD"; fi; }; f' \
+            clone --mirror "https://github.com/$GITHUB_REPOSITORY.git" "$RUNNER_TEMP/backup-source.git"
+
+      - name: Push and verify branches and tags
+        env:
+          BACKUP_GIT_PASSWORD: ${{ secrets.BACKUP_TOKEN }}
+          REPOSITORY_NAME: ${{ github.event.repository.name }}
+          GIT_TERMINAL_PROMPT: '0'
+        run: |
+          if [[ -z "$BACKUP_GIT_PASSWORD" ]]; then
+            echo '::error::The BACKUP_TOKEN Actions secret is missing.'
+            exit 1
+          fi
+
+          git_backup() {
+            git -c credential.helper= \
+            -c 'credential.helper=!f() { if [ "$1" = get ]; then printf "username=x-access-token\npassword=%s\n" "$BACKUP_GIT_PASSWORD"; fi; }; f' \
+            "$@"
+          }
+
+          cd "$RUNNER_TEMP/backup-source.git"
+          backup_url="https://github.com/Yusi-Technologies-Backup/$REPOSITORY_NAME.git"
+          push_status=0
+          git_backup push --porcelain "$backup_url" \
+            'refs/heads/*:refs/heads/*' 'refs/tags/*:refs/tags/*' || push_status=$?
+
+          git for-each-ref --format='%(objectname)%09%(refname)' refs/heads refs/tags > "$RUNNER_TEMP/source-refs"
+          git_backup ls-remote --refs "$backup_url" 'refs/heads/*' 'refs/tags/*' > "$RUNNER_TEMP/backup-refs"
+          awk -F '\t' '
+            FILENAME == ARGV[1] { backup[$2] = $1; next }
+            !($2 in backup) {
+              printf "Missing backup ref %s (source %s)\n", $2, $1
+              mismatch = 1
+              next
+            }
+            backup[$2] != $1 {
+              printf "Different ref %s (source %s, backup %s)\n", $2, $1, backup[$2]
+              mismatch = 1
+            }
+            END { exit mismatch }
+          ' "$RUNNER_TEMP/backup-refs" "$RUNNER_TEMP/source-refs"
+          exit "$push_status"
